@@ -1,0 +1,17 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#0A0E14" android:pathData="M0,0h108v108h-108z" />
+    <!-- corpo do DVR -->
+    <path android:fillColor="#16202C" android:pathData="M18,40h72v32h-72z" />
+    <path android:strokeColor="#2BB3FF" android:strokeWidth="2" android:fillColor="#00000000"
+        android:pathData="M18,40h72v32h-72z" />
+    <!-- lente/câmera -->
+    <path android:fillColor="#2BB3FF" android:pathData="M54,24m-10,0a10,10 0,1 1,20 0a10,10 0,1 1,-20 0" />
+    <path android:fillColor="#0A0E14" android:pathData="M54,24m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+    <!-- leds -->
+    <path android:fillColor="#19E68C" android:pathData="M26,56m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0" />
+    <path android:fillColor="#FF4D4D" android:pathData="M38,56m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0" />
+</vector>
