@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -128,6 +129,15 @@ fun NetworkScreen(vm: NetworkViewModel) {
                     cfg.endpoints.forEach { ep -> EndpointRow(ep) { copy(ctx, it) } }
                 }
                 Spacer(Modifier.size(8.dp))
+                val batteryOk = remember(cfg.running, net) { ignoresBattery(ctx) }
+                if (!batteryOk) {
+                    OutlinedButton(onClick = { askIgnoreBattery(ctx) }) {
+                        Text("Não deixar o Android pausar o DVR (bateria)")
+                    }
+                    Text("Sem isso, com a tela apagada o Android pode cortar a transmissão e o VMS perde o ao vivo.",
+                        color = Warn, fontSize = 11.sp)
+                    Spacer(Modifier.size(8.dp))
+                }
                 Text("Dica: o endereço \"Rede local\" só funciona com o VMS na mesma rede Wi-Fi. " +
                     "Para o PC continuar vendo ao vivo mesmo trocando de rede, ligue o Tailscale neste " +
                     "aparelho e no PC e cadastre no VMS o endereço \"Tailscale\" (100.x) — ele não muda. " +
@@ -258,6 +268,28 @@ private fun copy(ctx: Context, text: String) {
     (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
         .setPrimaryClip(ClipData.newPlainText("NeuraVision", text))
     Toast.makeText(ctx, "Endereço copiado", Toast.LENGTH_SHORT).show()
+}
+
+private fun ignoresBattery(ctx: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+    val pm = ctx.getSystemService(PowerManager::class.java) ?: return true
+    return pm.isIgnoringBatteryOptimizations(ctx.packageName)
+}
+
+@android.annotation.SuppressLint("BatteryLife")
+private fun askIgnoreBattery(ctx: Context) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    runCatching {
+        ctx.startActivity(
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }.onFailure {
+        runCatching {
+            ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
 }
 
 private fun openWifi(ctx: Context) {

@@ -14,14 +14,17 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.victorlanes.dvrsim.App
 import com.victorlanes.dvrsim.MainActivity
 import com.victorlanes.dvrsim.R
+import com.victorlanes.dvrsim.data.db.Channel
 import com.victorlanes.dvrsim.data.db.SourceType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +54,17 @@ data class DvrEndpoint(
 class DvrService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val players = mutableListOf<MediaPlayer>()
+
+    /** Um canal sendo transmitido: o player do libVLC, a porta e o canal de origem. */
+    private class Stream(val channel: Channel, val port: Int, var player: MediaPlayer?)
+    private val streams = mutableListOf<Stream>()
+
+    /** Mantêm a CPU e o Wi-Fi acordados com a tela apagada (senão o VMS perde o ao vivo). */
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    /** Último IP da rede local visto — se mudar, as fontes RTSP são reabertas na rede nova. */
+    private var lastLanIp: String? = null
 
     companion object {
         const val ACTION_START = "com.victorlanes.dvrsim.START"
@@ -98,6 +111,7 @@ class DvrService : Service() {
         }
         val port = intent?.getIntExtra(EXTRA_PORT, 8554) ?: 8554
         startInForeground()
+        acquireLocks()
         status.value = "Iniciando servidor…"
         scope.launch { buildStreams(port) }
         return START_STICKY
@@ -131,33 +145,60 @@ class DvrService : Service() {
             endpoints.value = emptyList()
             return
         }
-        val libVlc = app.libVlc
         val eps = mutableListOf<DvrEndpoint>()
         chans.forEachIndexed { idx, ch ->
-            val port = basePort + idx
-            try {
-                val mp = MediaPlayer(libVlc)
-                val media = Media(libVlc, Uri.parse(ch.url))
-                if (ch.sourceType == SourceType.MP4) media.addOption(":input-repeat=65535")
-                media.addOption(":sout=#rtp{sdp=rtsp://0.0.0.0:$port/live}")
-                media.addOption(":sout-keep")
-                media.addOption(":sout-rtp-caching=300")
-                mp.media = media
-                media.release()
-                mp.play()
-                players.add(mp)
-            } catch (e: Throwable) { /* segue para o próximo */ }
+            val stream = Stream(ch, basePort + idx, null)
+            stream.player = openStream(stream)
+            streams.add(stream)
         }
 
         delay(1800) // tempo para os servidores subirem
-        chans.forEachIndexed { idx, ch ->
-            val port = basePort + idx
-            eps.add(DvrEndpoint(ch.name, "", port, NetInfo.isListening(port)))
+        streams.forEach { st ->
+            eps.add(DvrEndpoint(st.channel.name, "", st.port, NetInfo.isListening(st.port)))
         }
         endpoints.value = eps
         running.value = true
+        lastLanIp = NetInfo.primary()?.ip
         refreshAddresses()
         watchNetwork()
+    }
+
+    /**
+     * Abre a fonte do canal e a reexpõe como servidor RTSP em 0.0.0.0:porta/live
+     * (todas as interfaces: Wi-Fi, dados móveis e Tailscale).
+     */
+    private fun openStream(st: Stream): MediaPlayer? = try {
+        val libVlc = (applicationContext as App).libVlc
+        val mp = MediaPlayer(libVlc)
+        val media = Media(libVlc, Uri.parse(st.channel.url))
+        if (st.channel.sourceType == SourceType.MP4) media.addOption(":input-repeat=65535")
+        media.addOption(":sout=#rtp{sdp=rtsp://0.0.0.0:${st.port}/live}")
+        media.addOption(":sout-keep")
+        media.addOption(":sout-rtp-caching=300")
+        mp.media = media
+        media.release()
+        mp.play()
+        mp
+    } catch (e: Throwable) { null }
+
+    private fun closePlayer(mp: MediaPlayer?) {
+        mp ?: return
+        runCatching { if (mp.isPlaying) mp.stop() }
+        runCatching { mp.release() }
+    }
+
+    /**
+     * Quando a rede local do aparelho muda (ex.: saiu do Wi-Fi para os dados), as fontes RTSP
+     * que vinham pela rede antiga travam. Reabre só esses canais; os MP4 (arquivo local) seguem.
+     */
+    private suspend fun reopenNetworkSources() {
+        streams.filter { it.channel.sourceType == SourceType.RTSP }.forEach { st ->
+            closePlayer(st.player)
+            delay(300) // libera a porta antes de reabrir
+            st.player = openStream(st)
+        }
+        delay(1500)
+        endpoints.value = endpoints.value.map { it.copy(listening = NetInfo.isListening(it.port)) }
     }
 
     /**
@@ -203,8 +244,40 @@ class DvrService : Service() {
     private fun scheduleRefresh() {
         scope.launch {
             delay(1500) // espera o IP novo ser atribuído
-            if (running.value) refreshAddresses()
+            if (!running.value) return@launch
+            val lan = NetInfo.primary()?.ip
+            if (lan != null && lastLanIp != null && lan != lastLanIp) {
+                status.value = "Rede mudou ($lastLanIp → $lan). Reabrindo as câmeras…"
+                lastLanIp = lan
+                reopenNetworkSources()
+            } else if (lan != null) {
+                lastLanIp = lan
+            }
+            refreshAddresses()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireLocks() {
+        if (wakeLock == null) {
+            wakeLock = getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dvrsim:server")
+                ?.apply { setReferenceCounted(false); acquire() }
+        }
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm?.createWifiLock(mode, "dvrsim:server")
+                ?.apply { setReferenceCounted(false); acquire() }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        wifiLock = null
     }
 
     private fun unwatchNetwork() {
@@ -215,11 +288,10 @@ class DvrService : Service() {
 
     private fun stopEverything() {
         unwatchNetwork()
-        players.forEach { mp ->
-            runCatching { if (mp.isPlaying) mp.stop() }
-            runCatching { mp.release() }
-        }
-        players.clear()
+        streams.forEach { closePlayer(it.player) }
+        streams.clear()
+        releaseLocks()
+        lastLanIp = null
         running.value = false
         status.value = "Servidor desligado."
         endpoints.value = emptyList()
