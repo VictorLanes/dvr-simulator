@@ -88,6 +88,7 @@ fun NetworkScreen(vm: NetworkViewModel) {
                     }
                 }
                 KV("IP do aparelho", net.primaryIp.ifBlank { "—" }, big = true)
+                KV("IP Tailscale (VPN)", net.tailscaleIp ?: "desligado")
                 if (net.ips.size > 1) {
                     Spacer(Modifier.size(4.dp))
                     net.ips.forEach { KV(it.iface, it.ip) }
@@ -127,8 +128,10 @@ fun NetworkScreen(vm: NetworkViewModel) {
                     cfg.endpoints.forEach { ep -> EndpointRow(ep) { copy(ctx, it) } }
                 }
                 Spacer(Modifier.size(8.dp))
-                Text("Dica: o VMS precisa estar na mesma rede Wi-Fi. A porta 554 é bloqueada " +
-                    "pelo Android sem root — por isso o padrão é 8554.",
+                Text("Dica: o endereço \"Rede local\" só funciona com o VMS na mesma rede Wi-Fi. " +
+                    "Para o PC continuar vendo ao vivo mesmo trocando de rede, ligue o Tailscale neste " +
+                    "aparelho e no PC e cadastre no VMS o endereço \"Tailscale\" (100.x) — ele não muda. " +
+                    "No VMS, prefira RTSP por TCP. A porta 554 é bloqueada pelo Android sem root — por isso o padrão é 8554.",
                     color = TextMut, fontSize = 11.sp)
             }
         }
@@ -198,9 +201,20 @@ private fun EndpointRow(ep: DvrEndpoint, onCopy: (String) -> Unit) {
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             Text(ep.name, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Text(ep.url, color = Accent, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            UrlLine("Rede local", ep.url, onCopy)
+            ep.tailscaleUrl?.let { UrlLine("Tailscale", it, onCopy) }
         }
-        IconButton(onClick = { onCopy(ep.url) }) {
+    }
+}
+
+@Composable
+private fun UrlLine(label: String, url: String, onCopy: (String) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(label, color = TextMut, fontSize = 10.sp)
+            Text(url, color = Accent, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+        }
+        IconButton(onClick = { onCopy(url) }) {
             Icon(Icons.Filled.ContentCopy, "Copiar", tint = Accent, modifier = Modifier.size(18.dp))
         }
     }

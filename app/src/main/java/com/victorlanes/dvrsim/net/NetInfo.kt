@@ -29,12 +29,27 @@ object NetInfo {
         return out
     }
 
-    /** IP principal (prioriza Wi-Fi). */
+    /** IP principal da rede local (prioriza Wi-Fi; ignora o IP da VPN Tailscale). */
     fun primary(): Addr? {
-        val list = ipv4List()
+        val list = ipv4List().filterNot { isTailscaleIp(it.ip) }
         return list.firstOrNull { it.iface.contains("wlan", true) }
             ?: list.firstOrNull { it.iface.contains("eth", true) || it.iface.contains("ap", true) }
             ?: list.firstOrNull()
+    }
+
+    /**
+     * IP do Tailscale (faixa CGNAT 100.64.0.0/10, normalmente na interface tun0).
+     * Esse IP não muda quando o aparelho ou o PC trocam de rede, então é o endereço
+     * ideal para o VMS acessar o DVR de qualquer lugar.
+     */
+    fun tailscale(): Addr? = ipv4List().firstOrNull { isTailscaleIp(it.ip) }
+
+    fun isTailscaleIp(ip: String): Boolean {
+        val p = ip.split(".")
+        if (p.size != 4) return false
+        val a = p[0].toIntOrNull() ?: return false
+        val b = p[1].toIntOrNull() ?: return false
+        return a == 100 && b in 64..127
     }
 
     /** Gateway (roteador) estimado a partir do Wi-Fi; cai para .1 da sub-rede. */

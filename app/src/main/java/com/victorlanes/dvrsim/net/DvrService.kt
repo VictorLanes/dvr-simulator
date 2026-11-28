@@ -8,6 +8,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -33,7 +38,9 @@ data class DvrEndpoint(
     val name: String,
     val url: String,
     val port: Int,
-    val listening: Boolean
+    val listening: Boolean,
+    /** Endereço pelo Tailscale (funciona mesmo com o PC em outra rede). Null se a VPN estiver desligada. */
+    val tailscaleUrl: String? = null
 )
 
 /**
@@ -143,21 +150,71 @@ class DvrService : Service() {
         }
 
         delay(1800) // tempo para os servidores subirem
-        val ip = NetInfo.primary()?.ip ?: "SEU_IP"
         chans.forEachIndexed { idx, ch ->
             val port = basePort + idx
-            eps.add(DvrEndpoint(ch.name, "rtsp://$ip:$port/live", port, NetInfo.isListening(port)))
+            eps.add(DvrEndpoint(ch.name, "", port, NetInfo.isListening(port)))
         }
         endpoints.value = eps
         running.value = true
+        refreshAddresses()
+        watchNetwork()
+    }
+
+    /**
+     * Recalcula os endereços com os IPs atuais. O servidor escuta em 0.0.0.0 (todas as
+     * interfaces), então ele continua funcionando ao trocar de rede — só o endereço mostrado muda.
+     */
+    private fun refreshAddresses() {
+        val lan = NetInfo.primary()?.ip ?: "SEU_IP"
+        val ts = NetInfo.tailscale()?.ip
+        val eps = endpoints.value.map { ep ->
+            ep.copy(
+                url = "rtsp://$lan:${ep.port}/live",
+                tailscaleUrl = ts?.let { "rtsp://$it:${ep.port}/live" }
+            )
+        }
+        endpoints.value = eps
+        if (eps.isEmpty()) return
         val ok = eps.count { it.listening }
-        status.value = if (ok > 0)
-            "Servidor ativo · $ok de ${eps.size} canal(is) ouvindo na rede."
-        else
-            "O servidor subiu, mas nenhuma porta respondeu. Seu aparelho pode não permitir transmitir RTSP (ou a porta está ocupada)."
+        status.value = when {
+            ok == 0 -> "O servidor subiu, mas nenhuma porta respondeu. Seu aparelho pode não permitir transmitir RTSP (ou a porta está ocupada)."
+            ts != null -> "Servidor ativo · $ok de ${eps.size} canal(is) · Tailscale ligado ($ts): acesso de qualquer rede."
+            else -> "Servidor ativo · $ok de ${eps.size} canal(is) ouvindo na rede local. Ligue o Tailscale para acessar de outra rede."
+        }
+    }
+
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** Atualiza os endereços sempre que o Wi-Fi, os dados móveis ou a VPN (Tailscale) mudarem. */
+    private fun watchNetwork() {
+        if (netCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val request = NetworkRequest.Builder()
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) // inclui a VPN do Tailscale
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { scheduleRefresh() }
+            override fun onLost(network: Network) { scheduleRefresh() }
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) { scheduleRefresh() }
+        }
+        runCatching { cm.registerNetworkCallback(request, cb); netCallback = cb }
+    }
+
+    private fun scheduleRefresh() {
+        scope.launch {
+            delay(1500) // espera o IP novo ser atribuído
+            if (running.value) refreshAddresses()
+        }
+    }
+
+    private fun unwatchNetwork() {
+        val cb = netCallback ?: return
+        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        netCallback = null
     }
 
     private fun stopEverything() {
+        unwatchNetwork()
         players.forEach { mp ->
             runCatching { if (mp.isPlaying) mp.stop() }
             runCatching { mp.release() }
