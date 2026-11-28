@@ -1,0 +1,176 @@
+package com.victorlanes.dvrsim.net
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.victorlanes.dvrsim.App
+import com.victorlanes.dvrsim.MainActivity
+import com.victorlanes.dvrsim.R
+import com.victorlanes.dvrsim.data.db.SourceType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer
+
+/** Um canal servido pelo "DVR" (endereço RTSP que o VMS deve usar). */
+data class DvrEndpoint(
+    val name: String,
+    val url: String,
+    val port: Int,
+    val listening: Boolean
+)
+
+/**
+ * Serviço em primeiro plano que transforma o aparelho num "DVR": transmite cada canal
+ * cadastrado por RTSP (via libVLC), uma porta por canal a partir da porta RTSP configurada.
+ * Assim o seu VMS se conecta ao IP do aparelho e enxerga as câmeras como um DVR real.
+ */
+class DvrService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val players = mutableListOf<MediaPlayer>()
+
+    companion object {
+        const val ACTION_START = "com.victorlanes.dvrsim.START"
+        const val ACTION_STOP = "com.victorlanes.dvrsim.STOP"
+        const val EXTRA_PORT = "port"
+        private const val CH_ID = "dvr_server"
+        private const val NOTIF_ID = 42
+        private const val MAX_CHANNELS = 6
+
+        val running = MutableStateFlow(false)
+        val status = MutableStateFlow("")
+        val endpoints = MutableStateFlow<List<DvrEndpoint>>(emptyList())
+
+        fun start(context: Context, rtspPort: Int) {
+            val i = Intent(context, DvrService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_PORT, rtspPort)
+            }
+            ContextCompat.startForegroundService(context, i)
+        }
+
+        fun stop(context: Context) {
+            context.startService(Intent(context, DvrService::class.java).apply { action = ACTION_STOP })
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr.createNotificationChannel(
+                NotificationChannel(CH_ID, "Servidor DVR", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopEverything()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val port = intent?.getIntExtra(EXTRA_PORT, 8554) ?: 8554
+        startInForeground()
+        status.value = "Iniciando servidor…"
+        scope.launch { buildStreams(port) }
+        return START_STICKY
+    }
+
+    private fun startInForeground() {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif: Notification = NotificationCompat.Builder(this, CH_ID)
+            .setContentTitle("DVR ativo")
+            .setContentText("Transmitindo câmeras por RTSP")
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(this, NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private suspend fun buildStreams(basePort: Int) {
+        val app = applicationContext as App
+        val chans = app.repo.getChannels().take(MAX_CHANNELS)
+        if (chans.isEmpty()) {
+            status.value = "Nenhuma câmera cadastrada para transmitir."
+            running.value = true
+            endpoints.value = emptyList()
+            return
+        }
+        val libVlc = app.libVlc
+        val eps = mutableListOf<DvrEndpoint>()
+        chans.forEachIndexed { idx, ch ->
+            val port = basePort + idx
+            try {
+                val mp = MediaPlayer(libVlc)
+                val media = Media(libVlc, Uri.parse(ch.url))
+                if (ch.sourceType == SourceType.MP4) media.addOption(":input-repeat=65535")
+                media.addOption(":sout=#rtp{sdp=rtsp://0.0.0.0:$port/live}")
+                media.addOption(":sout-keep")
+                media.addOption(":sout-rtp-caching=300")
+                mp.media = media
+                media.release()
+                mp.play()
+                players.add(mp)
+            } catch (e: Throwable) { /* segue para o próximo */ }
+        }
+
+        delay(1800) // tempo para os servidores subirem
+        val ip = NetInfo.primary()?.ip ?: "SEU_IP"
+        chans.forEachIndexed { idx, ch ->
+            val port = basePort + idx
+            eps.add(DvrEndpoint(ch.name, "rtsp://$ip:$port/live", port, NetInfo.isListening(port)))
+        }
+        endpoints.value = eps
+        running.value = true
+        val ok = eps.count { it.listening }
+        status.value = if (ok > 0)
+            "Servidor ativo · $ok de ${eps.size} canal(is) ouvindo na rede."
+        else
+            "O servidor subiu, mas nenhuma porta respondeu. Seu aparelho pode não permitir transmitir RTSP (ou a porta está ocupada)."
+    }
+
+    private fun stopEverything() {
+        players.forEach { mp ->
+            runCatching { if (mp.isPlaying) mp.stop() }
+            runCatching { mp.release() }
+        }
+        players.clear()
+        running.value = false
+        status.value = "Servidor desligado."
+        endpoints.value = emptyList()
+    }
+
+    override fun onDestroy() {
+        stopEverything()
+        scope.cancel()
+        super.onDestroy()
+    }
+}

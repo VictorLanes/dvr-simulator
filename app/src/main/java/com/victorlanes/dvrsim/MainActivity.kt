@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
@@ -32,6 +33,8 @@ import androidx.navigation.compose.rememberNavController
 import com.victorlanes.dvrsim.ui.cameras.CamerasScreen
 import com.victorlanes.dvrsim.ui.cameras.CamerasViewModel
 import com.victorlanes.dvrsim.ui.live.LiveScreen
+import com.victorlanes.dvrsim.ui.network.NetworkScreen
+import com.victorlanes.dvrsim.ui.network.NetworkViewModel
 import com.victorlanes.dvrsim.ui.storage.StorageScreen
 import com.victorlanes.dvrsim.ui.storage.StorageViewModel
 import com.victorlanes.dvrsim.ui.theme.Accent
@@ -48,17 +51,19 @@ class MainActivity : ComponentActivity() {
 private sealed class Dest(val route: String, val label: String, val icon: ImageVector) {
     data object Live : Dest("live", "Ao Vivo", Icons.Filled.Videocam)
     data object Cameras : Dest("cameras", "Câmeras", Icons.Filled.GridView)
-    data object Storage : Dest("storage", "Armazenamento", Icons.Filled.Storage)
+    data object Network : Dest("network", "Rede", Icons.Filled.Router)
+    data object Storage : Dest("storage", "Armazém", Icons.Filled.Storage)
 }
 
 @Composable
 private fun AppRoot() {
     val nav = rememberNavController()
-    val items = listOf(Dest.Live, Dest.Cameras, Dest.Storage)
+    val items = listOf(Dest.Live, Dest.Cameras, Dest.Network, Dest.Storage)
 
     val app = LocalContext.current.applicationContext as App
     val camerasVm: CamerasViewModel = viewModel()
     val storageVm: StorageViewModel = viewModel()
+    val networkVm: NetworkViewModel = viewModel()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -96,6 +101,7 @@ private fun AppRoot() {
         ) {
             composable(Dest.Live.route) { LiveScreen(camerasVm, app.libVlc) }
             composable(Dest.Cameras.route) { CamerasScreen(camerasVm) }
+            composable(Dest.Network.route) { NetworkScreen(networkVm) }
             composable(Dest.Storage.route) { StorageScreen(storageVm) }
         }
     }
